@@ -1,0 +1,1848 @@
+name: Construir ALFRED
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+      - name: Crear el codigo de ALFRED
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'ALFRED_FIN'
+          plugins {
+              id("com.android.application")
+          }
+
+          android {
+              namespace = "com.alfred.asistente"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.alfred.asistente"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          ALFRED_FIN
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'ALFRED_FIN'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+              <!-- Para poder ver y abrir las apps instaladas -->
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_alfred"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".ListenerService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <service
+                      android:name=".AlfredAccessibilityService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          ALFRED_FIN
+          mkdir -p app/src/main/java/com/alfred/asistente
+          cat > app/src/main/java/com/alfred/asistente/Agent.java <<'ALFRED_FIN'
+          package com.alfred.asistente;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.hardware.camera2.CameraCharacteristics;
+          import android.hardware.camera2.CameraManager;
+          import android.media.AudioManager;
+          import android.net.Uri;
+          import android.provider.AlarmClock;
+
+          import org.json.JSONObject;
+
+          import java.text.Normalizer;
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayList;
+          import java.util.Date;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          /**
+           * El "cerebro": recibe una orden, mira la pantalla, le pregunta a Gemini
+           * qué hacer, lo hace, y repite hasta terminar.
+           */
+          public final class Agent {
+              private static final int MAX_STEPS = 20;
+              private static Agent instance;
+
+              private final Context ctx;
+              private final ExecutorService exec = Executors.newSingleThreadExecutor();
+              private volatile boolean busy = false;
+              private volatile boolean cancel = false;
+              private Runnable onFinished;
+
+              public static synchronized Agent get(Context c) {
+                  if (instance == null) instance = new Agent(c.getApplicationContext());
+                  return instance;
+              }
+
+              private Agent(Context c) { ctx = c; }
+
+              public boolean isBusy() { return busy; }
+
+              /** Memoria corta: las últimas órdenes y respuestas. */
+              private final java.util.ArrayDeque<String> memory = new java.util.ArrayDeque<>();
+
+              private void remember(String q, String a) {
+                  synchronized (memory) {
+                      memory.addLast(q);
+                      memory.addLast(a);
+                      while (memory.size() > 12) memory.removeFirst();
+                  }
+              }
+
+              public void forget() { synchronized (memory) { memory.clear(); } }
+
+              public void cancel() {
+                  if (busy) { cancel = true; AlfredLog.add("Cancelando la tarea actual…"); }
+              }
+
+              public void setOnFinished(Runnable r) { onFinished = r; }
+
+              public void run(final String command) {
+                  if (busy) {
+                      Speaker.get(ctx).say("Estoy terminando otra tarea, señor. Dígame detente si quiere cancelarla.", null);
+                      return;
+                  }
+                  busy = true;
+                  cancel = false;
+                  AlfredLog.add("ORDEN: " + command);
+                  exec.execute(() -> {
+                      String finalSay;
+                      try {
+                          finalSay = loop(command);
+                      } catch (Exception e) {
+                          AlfredLog.add("Error: " + e.getMessage());
+                          finalSay = friendlyError(e);
+                      }
+                      remember("Usuario: " + command, "ALFRED: " + finalSay);
+                      busy = false;
+                      final String say = finalSay;
+                      Speaker.get(ctx).say(say, onFinished);
+                  });
+              }
+
+              private String friendlyError(Exception e) {
+                  String m = String.valueOf(e.getMessage());
+                  if (e instanceof GeminiClient.ApiException) {
+                      int code = ((GeminiClient.ApiException) e).code;
+                      if (code == 400 || code == 401 || code == 403) return "Mi clave de acceso a la inteligencia artificial no funciona. Revísela en la app, señor.";
+                      if (code == 429) return "Llegué al límite gratuito de la inteligencia artificial por ahora. Intente en un momento.";
+                  }
+                  if (m.contains("Unable to resolve host") || m.contains("timeout")) return "No tengo conexión a internet, señor.";
+                  return "Tuve un problema: " + m;
+              }
+
+              private String loop(String command) throws Exception {
+                  if (!Prefs.brainReady(ctx)) return "Primero necesito que guarde su clave de API en la app.";
+
+                  String apps = installedAppsList();
+                  List<String> history = new ArrayList<>();
+                  String system = systemPrompt();
+
+                  for (int step = 1; step <= MAX_STEPS; step++) {
+                      if (cancel) return "Tarea cancelada.";
+
+                      AlfredAccessibilityService svc = AlfredAccessibilityService.get();
+                      String screen = svc != null ? svc.dumpScreen()
+                              : "(ACCESIBILIDAD DESACTIVADA: no puedes ver ni tocar la pantalla. Solo puedes usar open_app, call, alarm, timer, torch, volume, open_url, done.)";
+
+                      StringBuilder user = new StringBuilder();
+                      user.append("Fecha y hora: ").append(new SimpleDateFormat("EEEE d 'de' MMMM yyyy, HH:mm", new Locale("es", "MX")).format(new Date())).append("\n");
+                      synchronized (memory) {
+                          if (!memory.isEmpty()) {
+                              user.append("CONVERSACIÓN RECIENTE (para entender referencias como 'eso', 'otra vez', 'a él'):\n");
+                              for (String m : memory) user.append(m).append('\n');
+                              user.append('\n');
+                          }
+                      }
+                      user.append("ORDEN DEL USUARIO: ").append(command).append("\n\n");
+                      user.append("APPS INSTALADAS: ").append(apps).append("\n\n");
+                      user.append("PASOS YA HECHOS (").append(history.size()).append("):\n");
+                      if (history.isEmpty()) user.append("(ninguno)\n");
+                      for (String h : history) user.append(h).append('\n');
+                      user.append("\nPANTALLA ACTUAL (paso ").append(step).append(" de máximo ").append(MAX_STEPS).append("):\n");
+                      user.append(screen).append("\n\nResponde SOLO con el JSON de la siguiente acción.");
+
+                      String raw = GeminiClient.think(ctx, system, user.toString());
+                      JSONObject a = parseJson(raw);
+                      String action = a.optString("action", "done");
+                      String thought = a.optString("thought", "");
+                      if (!thought.isEmpty()) AlfredLog.add("Pienso: " + thought);
+
+                      if (action.equals("done")) return a.optString("say", "Listo, señor.");
+
+                      if (cancel) return "Tarea cancelada.";
+                      String result = execute(action, a, svc);
+                      AlfredLog.add("Paso " + step + ": " + action + " → " + result);
+                      history.add(step + ". " + describe(a) + " → " + result);
+
+                      if (a.has("say") && !a.optString("say").isEmpty()) {
+                          Speaker.get(ctx).say(a.optString("say"), null);
+                      }
+                      Thread.sleep(action.equals("wait") ? 0 : 1300);
+                  }
+                  return "Hice todo lo que pude en " + MAX_STEPS + " pasos, pero no logré terminar. ¿Quiere que lo intente de otra forma?";
+              }
+
+              private static JSONObject parseJson(String raw) throws Exception {
+                  String s = raw.trim();
+                  int i = s.indexOf('{'), j = s.lastIndexOf('}');
+                  if (i >= 0 && j > i) s = s.substring(i, j + 1);
+                  return new JSONObject(s);
+              }
+
+              private static String describe(JSONObject a) {
+                  JSONObject c = new JSONObject();
+                  try {
+                      java.util.Iterator<String> it = a.keys();
+                      while (it.hasNext()) {
+                          String k = it.next();
+                          if (!k.equals("thought")) c.put(k, a.get(k));
+                      }
+                  } catch (Exception ignored) {}
+                  return c.toString();
+              }
+
+              // ---------------------------------------------------------------- ejecutar acciones
+
+              private String execute(String action, JSONObject a, AlfredAccessibilityService svc) {
+                  try {
+                      switch (action) {
+                          case "open_app": return openApp(a.optString("app"));
+                          case "open_url": return startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(a.optString("url"))));
+                          case "call": {
+                              Intent i = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(a.optString("number"))));
+                              return startActivity(i);
+                          }
+                          case "alarm": {
+                              Intent i = new Intent(AlarmClock.ACTION_SET_ALARM)
+                                      .putExtra(AlarmClock.EXTRA_HOUR, a.optInt("hour"))
+                                      .putExtra(AlarmClock.EXTRA_MINUTES, a.optInt("minute"))
+                                      .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "ALFRED"))
+                                      .putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+                              return startActivity(i);
+                          }
+                          case "timer": {
+                              Intent i = new Intent(AlarmClock.ACTION_SET_TIMER)
+                                      .putExtra(AlarmClock.EXTRA_LENGTH, a.optInt("seconds"))
+                                      .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "ALFRED"))
+                                      .putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+                              return startActivity(i);
+                          }
+                          case "torch": return torch(a.optBoolean("on", true));
+                          case "volume": return volume(a.optString("direction", "up"), a.optInt("steps", 1));
+                          case "wait": Thread.sleep(Math.min(8000, Math.max(300, a.optInt("ms", 1500)))); return "ok";
+                      }
+
+                      if (svc == null) return "no puedo: la accesibilidad de ALFRED está desactivada";
+                      switch (action) {
+                          case "click": return svc.click(a.optInt("id", -1), false);
+                          case "long_click": return svc.click(a.optInt("id", -1), true);
+                          case "type": return svc.type(a.optInt("id", -1), a.optString("text"), a.optBoolean("append", false));
+                          case "scroll": return svc.scroll(a.optString("direction", "down"), a.optInt("id", -1));
+                          case "tap": return svc.tap(a.optInt("x"), a.optInt("y"), 60) ? "ok" : "falló";
+                          case "swipe": return svc.swipe(a.optInt("x1"), a.optInt("y1"), a.optInt("x2"), a.optInt("y2"), 350) ? "ok" : "falló";
+                          case "back": case "home": case "recents": case "notifications":
+                          case "quick_settings": case "lock_screen": case "screenshot":
+                              return svc.global(action) ? "ok" : "falló";
+                          default: return "acción desconocida: " + action;
+                      }
+                  } catch (Exception e) {
+                      return "error: " + e.getMessage();
+                  }
+              }
+
+              /** Abre actividades desde el servicio de accesibilidad (Android lo permite en segundo plano). */
+              private String startActivity(Intent i) {
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  Context c = AlfredAccessibilityService.get() != null ? AlfredAccessibilityService.get() : ctx;
+                  try {
+                      c.startActivity(i);
+                      return "ok";
+                  } catch (SecurityException se) {
+                      return "falta un permiso: " + se.getMessage();
+                  } catch (Exception e) {
+                      return "no se pudo: " + e.getMessage();
+                  }
+              }
+
+              private String openApp(String name) {
+                  PackageManager pm = ctx.getPackageManager();
+                  String target = norm(name);
+                  ResolveInfo best = null;
+                  int bestScore = 0;
+                  for (ResolveInfo ri : launcherApps()) {
+                      String label = norm(ri.loadLabel(pm).toString());
+                      String pkg = ri.activityInfo.packageName.toLowerCase(Locale.ROOT);
+                      int score = 0;
+                      if (label.equals(target) || pkg.equals(name)) score = 3;
+                      else if (label.startsWith(target) || target.startsWith(label)) score = 2;
+                      else if (label.contains(target) || pkg.contains(target.replace(" ", ""))) score = 1;
+                      if (score > bestScore) { bestScore = score; best = ri; }
+                  }
+                  if (best == null) return "no encontré la app \"" + name + "\"";
+                  Intent i = pm.getLaunchIntentForPackage(best.activityInfo.packageName);
+                  if (i == null) return "esa app no se puede abrir";
+                  i.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                  return startActivity(i) + " (" + best.loadLabel(pm) + ")";
+              }
+
+              private List<ResolveInfo> launcherApps() {
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  return ctx.getPackageManager().queryIntentActivities(i, 0);
+              }
+
+              private String installedAppsList() {
+                  PackageManager pm = ctx.getPackageManager();
+                  List<String> names = new ArrayList<>();
+                  for (ResolveInfo ri : launcherApps()) {
+                      String l = ri.loadLabel(pm).toString();
+                      if (!names.contains(l)) names.add(l);
+                  }
+                  java.util.Collections.sort(names, String.CASE_INSENSITIVE_ORDER);
+                  return String.join(", ", names);
+              }
+
+              private static String norm(String s) {
+                  if (s == null) return "";
+                  String n = Normalizer.normalize(s.toLowerCase(Locale.ROOT), Normalizer.Form.NFD);
+                  return n.replaceAll("\\p{M}", "").trim();
+              }
+
+              private String torch(boolean on) throws Exception {
+                  CameraManager cm = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+                  for (String id : cm.getCameraIdList()) {
+                      Boolean flash = cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                      if (Boolean.TRUE.equals(flash)) { cm.setTorchMode(id, on); return "ok"; }
+                  }
+                  return "no hay linterna";
+              }
+
+              private String volume(String dir, int steps) {
+                  AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                  int adj = "down".equals(dir) ? AudioManager.ADJUST_LOWER
+                          : "mute".equals(dir) ? AudioManager.ADJUST_MUTE
+                          : "unmute".equals(dir) ? AudioManager.ADJUST_UNMUTE
+                          : AudioManager.ADJUST_RAISE;
+                  int n = (adj == AudioManager.ADJUST_MUTE || adj == AudioManager.ADJUST_UNMUTE) ? 1 : Math.max(1, Math.min(15, steps));
+                  for (int k = 0; k < n; k++) am.adjustStreamVolume(AudioManager.STREAM_MUSIC, adj, AudioManager.FLAG_SHOW_UI);
+                  return "ok";
+              }
+
+              // ---------------------------------------------------------------- instrucciones para la IA
+
+              private static String systemPrompt() {
+                  return "Eres ALFRED, el mayordomo digital del usuario, al estilo de Jarvis de Iron Man: " +
+                      "elegante, leal, breve y con un toque de humor británico. Hablas español de México y llamas al usuario 'señor'. " +
+                      "Controlas su celular Samsung Android paso a paso. En cada turno ves la ORDEN, los PASOS YA HECHOS " +
+                      "y la PANTALLA ACTUAL (elementos numerados [id] con su texto, tipo y coordenadas @x,y). " +
+                      "Decide UNA sola acción y responde SOLO con un objeto JSON.\n\n" +
+                      "ACCIONES DISPONIBLES (campo \"action\"):\n" +
+                      "- open_app {app: nombre exacto de la lista de APPS INSTALADAS}\n" +
+                      "- click {id} | long_click {id}\n" +
+                      "- type {id, text, append?: bool}  (escribe en un campo de texto; si id=-1 usa el campo enfocado)\n" +
+                      "- scroll {direction: down|up|left|right, id?: elemento desplazable}\n" +
+                      "- tap {x, y} | swipe {x1, y1, x2, y2}  (solo si no hay un id adecuado)\n" +
+                      "- back | home | recents | notifications | quick_settings | lock_screen | screenshot\n" +
+                      "- call {number}  (llama directo a un número)\n" +
+                      "- alarm {hour, minute, label} | timer {seconds, label}\n" +
+                      "- torch {on: bool}  (linterna) | volume {direction: up|down|mute|unmute, steps}\n" +
+                      "- open_url {url}  (también sirve para búsquedas: https://www.google.com/search?q=..., " +
+                      "mapas: https://maps.google.com/?q=..., WhatsApp: https://wa.me/52NUMERO?text=...)\n" +
+                      "- wait {ms}  (si la pantalla está cargando)\n" +
+                      "- done {say}  (cuando terminaste, no se puede, o el usuario solo quería platicar/preguntar algo; " +
+                      "'say' es lo que dirás en voz alta, máximo 2 frases)\n\n" +
+                      "FORMATO: {\"thought\": \"razonamiento muy breve\", \"action\": \"...\", ...parámetros..., \"say\": \"opcional\"}\n\n" +
+                      "REGLAS:\n" +
+                      "1. Revisa PASOS YA HECHOS para no repetir lo mismo; si algo falló dos veces, prueba otro camino o termina con done.\n" +
+                      "2. Para abrir apps usa open_app, no busques el ícono.\n" +
+                      "3. Para enviar un mensaje: abre la app, busca el chat, toca el campo de texto, escribe, y toca el botón Enviar.\n" +
+                      "4. NUNCA hagas pagos, compras, transferencias, ni borres cuentas, ni cambies contraseñas o permisos, " +
+                      "ni escribas contraseñas o códigos de verificación. En esos casos usa done y pide al usuario que lo haga él.\n" +
+                      "5. Antes de enviar algo a otra persona o publicar algo, asegúrate de que el texto es exactamente lo que pidió el usuario.\n" +
+                      "6. Si la pantalla está bloqueada o pide huella/PIN, usa done y dile al usuario que desbloquee el teléfono.\n" +
+                      "7. Si la orden es solo una pregunta o conversación (por ejemplo '¿qué hora es?' o 'cuéntame un chiste'), responde directo con done.\n" +
+                      "8. Usa los ids de la PANTALLA ACTUAL; cambian en cada paso.";
+              }
+          }
+          ALFRED_FIN
+          mkdir -p app/src/main/java/com/alfred/asistente
+          cat > app/src/main/java/com/alfred/asistente/AlfredAccessibilityService.java <<'ALFRED_FIN'
+          package com.alfred.asistente;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.graphics.Path;
+          import android.graphics.Rect;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.util.DisplayMetrics;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import android.view.accessibility.AccessibilityWindowInfo;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+
+          /**
+           * Los "ojos y dedos" de ALFRED: lee lo que hay en pantalla y toca,
+           * escribe o desliza. Solo actúa cuando el agente se lo pide.
+           */
+          public class AlfredAccessibilityService extends AccessibilityService {
+
+              private static volatile AlfredAccessibilityService instance;
+              private final List<AccessibilityNodeInfo> lastNodes = new ArrayList<>();
+              private volatile String currentPackage = "";
+
+              public static AlfredAccessibilityService get() { return instance; }
+              public static boolean isOn() { return instance != null; }
+
+              @Override
+              protected void onServiceConnected() {
+                  super.onServiceConnected();
+                  instance = this;
+                  AlfredLog.add("Accesibilidad conectada: ALFRED ya puede ver y tocar la pantalla");
+              }
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) {
+                  if (event != null && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                          && event.getPackageName() != null) {
+                      currentPackage = event.getPackageName().toString();
+                  }
+              }
+
+              @Override public void onInterrupt() {}
+
+              @Override
+              public void onDestroy() {
+                  instance = null;
+                  super.onDestroy();
+              }
+
+              // ---------------------------------------------------------------- lectura de pantalla
+
+              /** Describe la pantalla como una lista numerada que la IA puede entender. */
+              public synchronized String dumpScreen() {
+                  lastNodes.clear();
+                  StringBuilder sb = new StringBuilder();
+                  DisplayMetrics dm = getResources().getDisplayMetrics();
+                  sb.append("Pantalla ").append(dm.widthPixels).append("x").append(dm.heightPixels)
+                    .append(" | App en primer plano: ").append(currentPackage).append("\n");
+
+                  List<AccessibilityNodeInfo> roots = new ArrayList<>();
+                  try {
+                      for (AccessibilityWindowInfo w : getWindows()) {
+                          AccessibilityNodeInfo r = w.getRoot();
+                          if (r != null) roots.add(r);
+                      }
+                  } catch (Exception ignored) {}
+                  if (roots.isEmpty()) {
+                      AccessibilityNodeInfo r = getRootInActiveWindow();
+                      if (r != null) roots.add(r);
+                  }
+                  if (roots.isEmpty()) return sb.append("(no se pudo leer la pantalla)").toString();
+
+                  for (AccessibilityNodeInfo r : roots) {
+                      if (r.getPackageName() != null && r.getPackageName().toString().equals(getPackageName())) continue;
+                      walk(r, sb, 0);
+                      if (lastNodes.size() >= 150) break;
+                  }
+                  if (lastNodes.isEmpty()) sb.append("(pantalla sin elementos legibles)");
+                  return sb.toString();
+              }
+
+              private void walk(AccessibilityNodeInfo n, StringBuilder sb, int depth) {
+                  if (n == null || depth > 40 || lastNodes.size() >= 150) return;
+                  if (!n.isVisibleToUser()) return;
+
+                  String text = clean(n.getText());
+                  String desc = clean(n.getContentDescription());
+                  String hint = Build.VERSION.SDK_INT >= 26 ? clean(n.getHintText()) : "";
+                  boolean click = n.isClickable() || n.isLongClickable();
+                  boolean edit = n.isEditable();
+                  boolean scroll = n.isScrollable();
+                  boolean check = n.isCheckable();
+
+                  if (!text.isEmpty() || !desc.isEmpty() || click || edit || scroll) {
+                      String label = !text.isEmpty() ? text : !desc.isEmpty() ? desc : hint;
+                      if (label.isEmpty() && click) label = childText(n, 0);
+                      if (!label.isEmpty() || edit || scroll) {
+                          Rect b = new Rect();
+                          n.getBoundsInScreen(b);
+                          int id = lastNodes.size();
+                          lastNodes.add(n);
+                          sb.append('[').append(id).append("] ");
+                          String cls = n.getClassName() == null ? "" : n.getClassName().toString();
+                          cls = cls.substring(cls.lastIndexOf('.') + 1);
+                          sb.append(cls);
+                          if (!label.isEmpty()) sb.append(" \"").append(trim(label, 70)).append('"');
+                          if (!desc.isEmpty() && !desc.equals(label)) sb.append(" desc=\"").append(trim(desc, 40)).append('"');
+                          if (click) sb.append(" [tocable]");
+                          if (edit) sb.append(" [campo de texto]");
+                          if (scroll) sb.append(" [desplazable]");
+                          if (check) sb.append(n.isChecked() ? " [activado]" : " [desactivado]");
+                          sb.append(" @").append(b.centerX()).append(',').append(b.centerY()).append('\n');
+                      }
+                  }
+                  for (int i = 0; i < n.getChildCount(); i++) walk(n.getChild(i), sb, depth + 1);
+              }
+
+              private String childText(AccessibilityNodeInfo n, int depth) {
+                  if (n == null || depth > 4) return "";
+                  for (int i = 0; i < n.getChildCount(); i++) {
+                      AccessibilityNodeInfo c = n.getChild(i);
+                      if (c == null) continue;
+                      String t = clean(c.getText());
+                      if (t.isEmpty()) t = clean(c.getContentDescription());
+                      if (t.isEmpty()) t = childText(c, depth + 1);
+                      if (!t.isEmpty()) return t;
+                  }
+                  return "";
+              }
+
+              private static String clean(CharSequence cs) {
+                  return cs == null ? "" : cs.toString().replace('\n', ' ').replace('"', '\'').trim();
+              }
+
+              private static String trim(String s, int max) {
+                  return s.length() <= max ? s : s.substring(0, max) + "…";
+              }
+
+              public String currentPackage() { return currentPackage; }
+
+              // ---------------------------------------------------------------- acciones
+
+              private synchronized AccessibilityNodeInfo node(int id) {
+                  if (id < 0 || id >= lastNodes.size()) return null;
+                  AccessibilityNodeInfo n = lastNodes.get(id);
+                  n.refresh();
+                  return n;
+              }
+
+              public String click(int id, boolean longPress) {
+                  AccessibilityNodeInfo n = node(id);
+                  if (n == null) return "no existe el elemento " + id;
+                  int action = longPress ? AccessibilityNodeInfo.ACTION_LONG_CLICK : AccessibilityNodeInfo.ACTION_CLICK;
+                  AccessibilityNodeInfo p = n;
+                  for (int i = 0; i < 6 && p != null; i++) {
+                      if ((longPress ? p.isLongClickable() : p.isClickable()) && p.performAction(action)) return "ok";
+                      p = p.getParent();
+                  }
+                  Rect b = new Rect();
+                  n.getBoundsInScreen(b);
+                  return tap(b.centerX(), b.centerY(), longPress ? 800 : 60) ? "ok (toque en coordenadas)" : "no se pudo tocar";
+              }
+
+              public String type(int id, String text, boolean append) {
+                  AccessibilityNodeInfo n = id >= 0 ? node(id) : findFocusedInput();
+                  if (n == null) return "no encontré el campo de texto";
+                  if (!n.isFocused()) n.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                  String value = text;
+                  if (append && n.getText() != null) value = n.getText().toString() + text;
+                  Bundle args = new Bundle();
+                  args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value);
+                  return n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) ? "ok" : "no se pudo escribir";
+              }
+
+              private AccessibilityNodeInfo findFocusedInput() {
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  return root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+              }
+
+              public String scroll(String direction, int id) {
+                  boolean forward = !"up".equals(direction) && !"left".equals(direction);
+                  AccessibilityNodeInfo target = id >= 0 ? node(id) : null;
+                  if (target == null) {
+                      synchronized (this) {
+                          for (AccessibilityNodeInfo n : lastNodes) if (n.isScrollable()) { target = n; break; }
+                      }
+                  }
+                  int act = forward ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                  if (target != null && target.performAction(act)) return "ok";
+                  DisplayMetrics dm = getResources().getDisplayMetrics();
+                  int w = dm.widthPixels, h = dm.heightPixels;
+                  boolean ok;
+                  switch (direction == null ? "down" : direction) {
+                      case "up":    ok = swipe(w / 2, h * 3 / 10, w / 2, h * 7 / 10, 350); break;
+                      case "left":  ok = swipe(w * 2 / 10, h / 2, w * 8 / 10, h / 2, 300); break;
+                      case "right": ok = swipe(w * 8 / 10, h / 2, w * 2 / 10, h / 2, 300); break;
+                      default:      ok = swipe(w / 2, h * 7 / 10, w / 2, h * 3 / 10, 350);
+                  }
+                  return ok ? "ok (deslizando)" : "no se pudo desplazar";
+              }
+
+              public boolean tap(int x, int y, long durationMs) {
+                  Path p = new Path();
+                  p.moveTo(x, y);
+                  return gesture(p, durationMs);
+              }
+
+              public boolean swipe(int x1, int y1, int x2, int y2, long durationMs) {
+                  Path p = new Path();
+                  p.moveTo(x1, y1);
+                  p.lineTo(x2, y2);
+                  return gesture(p, durationMs);
+              }
+
+              private boolean gesture(Path path, long durationMs) {
+                  GestureDescription g = new GestureDescription.Builder()
+                          .addStroke(new GestureDescription.StrokeDescription(path, 0, Math.max(1, durationMs)))
+                          .build();
+                  final boolean[] result = {false};
+                  final CountDownLatch latch = new CountDownLatch(1);
+                  boolean sent = dispatchGesture(g, new GestureResultCallback() {
+                      @Override public void onCompleted(GestureDescription d) { result[0] = true; latch.countDown(); }
+                      @Override public void onCancelled(GestureDescription d) { latch.countDown(); }
+                  }, null);
+                  if (!sent) return false;
+                  try { latch.await(durationMs + 2000, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+                  return result[0];
+              }
+
+              public boolean global(String what) {
+                  int a;
+                  switch (what) {
+                      case "back": a = GLOBAL_ACTION_BACK; break;
+                      case "home": a = GLOBAL_ACTION_HOME; break;
+                      case "recents": a = GLOBAL_ACTION_RECENTS; break;
+                      case "notifications": a = GLOBAL_ACTION_NOTIFICATIONS; break;
+                      case "quick_settings": a = GLOBAL_ACTION_QUICK_SETTINGS; break;
+                      case "lock_screen":
+                          if (Build.VERSION.SDK_INT < 28) return false;
+                          a = GLOBAL_ACTION_LOCK_SCREEN; break;
+                      case "screenshot":
+                          if (Build.VERSION.SDK_INT < 28) return false;
+                          a = GLOBAL_ACTION_TAKE_SCREENSHOT; break;
+                      default: return false;
+                  }
+                  return performGlobalAction(a);
+              }
+          }
+          ALFRED_FIN
+          mkdir -p app/src/main/java/com/alfred/asistente
+          cat > app/src/main/java/com/alfred/asistente/AlfredLog.java <<'ALFRED_FIN'
+          package com.alfred.asistente;
+
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.Log;
+
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayDeque;
+          import java.util.Date;
+          import java.util.Locale;
+
+          /** Bitácora en memoria que se muestra en la pantalla principal. */
+          public final class AlfredLog {
+              public interface Listener { void onLog(String all); }
+
+              private static final ArrayDeque<String> lines = new ArrayDeque<>();
+              private static final Handler main = new Handler(Looper.getMainLooper());
+              private static Listener listener;
+
+              private AlfredLog() {}
+
+              public static synchronized void add(String msg) {
+                  Log.d("ALFRED", msg);
+                  String t = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
+                  lines.addFirst(t + "  " + msg);
+                  while (lines.size() > 80) lines.removeLast();
+                  notifyListener();
+              }
+
+              public static synchronized String all() {
+                  return String.join("\n", lines);
+              }
+
+              public static synchronized void setListener(Listener l) {
+                  listener = l;
+                  notifyListener();
+              }
+
+              private static void notifyListener() {
+                  final Listener l = listener;
+                  if (l == null) return;
+                  final String text = String.join("\n", lines);
+                  main.post(() -> l.onLog(text));
+              }
+          }
+          ALFRED_FIN
+          mkdir -p app/src/main/java/com/alfred/asistente
+          cat > app/src/main/java/com/alfred/asistente/GeminiClient.java <<'ALFRED_FIN'
+          package com.alfred.asistente;
+
+          import android.content.Context;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+
+          /**
+           * El "cerebro" de ALFRED: llama a Gemini (Google) o a Claude (Anthropic).
+           * Se usa siempre desde un hilo de fondo.
+           */
+          public final class GeminiClient {
+
+              public static class ApiException extends Exception {
+                  private static final long serialVersionUID = 1L;
+                  public final int code;
+                  public ApiException(int code, String msg) { super(msg); this.code = code; }
+              }
+
+              private GeminiClient() {}
+
+              /** Devuelve el texto (JSON) que contestó el cerebro elegido. */
+              public static String think(Context ctx, String system, String user) throws Exception {
+                  if (Prefs.BRAIN_CLAUDE.equals(Prefs.brain(ctx))) {
+                      return claude(Prefs.claudeKey(ctx), Prefs.claudeModel(ctx), system, user);
+                  }
+                  String model = Prefs.model(ctx);
+                  try {
+                      return gemini(Prefs.apiKey(ctx), model, system, user);
+                  } catch (ApiException e) {
+                      if (e.code == 404 && !Prefs.FALLBACK_MODEL.equals(model)) {
+                          AlfredLog.add("Modelo " + model + " no encontrado, probando " + Prefs.FALLBACK_MODEL);
+                          return gemini(Prefs.apiKey(ctx), Prefs.FALLBACK_MODEL, system, user);
+                      }
+                      throw e;
+                  }
+              }
+
+              // ---------------------------------------------------------------- Gemini
+
+              private static String gemini(String apiKey, String model, String system, String user) throws Exception {
+                  JSONObject body = new JSONObject();
+                  body.put("systemInstruction", new JSONObject()
+                          .put("parts", new JSONArray().put(new JSONObject().put("text", system))));
+                  body.put("contents", new JSONArray().put(new JSONObject()
+                          .put("role", "user")
+                          .put("parts", new JSONArray().put(new JSONObject().put("text", user)))));
+                  body.put("generationConfig", new JSONObject()
+                          .put("responseMimeType", "application/json")
+                          .put("temperature", 0.2));
+
+                  JSONObject json = postJson("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
+                          apiKey, body, 60000);
+                  JSONArray cands = json.optJSONArray("candidates");
+                  if (cands == null || cands.length() == 0) throw new ApiException(0, "La IA no devolvió respuesta");
+                  JSONArray parts = cands.getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+                  StringBuilder sb = new StringBuilder();
+                  for (int i = 0; i < parts.length(); i++) {
+                      JSONObject p = parts.getJSONObject(i);
+                      if (p.optBoolean("thought", false)) continue;
+                      sb.append(p.optString("text", ""));
+                  }
+                  return sb.toString();
+              }
+
+              /** POST a la API de Google con la clave en el encabezado. */
+              public static JSONObject postJson(String url, String apiKey, JSONObject body, int readTimeout) throws Exception {
+                  HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
+                  con.setRequestProperty("x-goog-api-key", apiKey);
+                  return send(con, body, readTimeout);
+              }
+
+              // ---------------------------------------------------------------- Claude
+
+              private static String claude(String apiKey, String model, String system, String user) throws Exception {
+                  JSONObject body = new JSONObject()
+                          .put("model", model)
+                          .put("max_tokens", 1024)
+                          .put("system", system)
+                          .put("messages", new JSONArray().put(new JSONObject()
+                                  .put("role", "user").put("content", user)));
+                  HttpURLConnection con = (HttpURLConnection) new URL("https://api.anthropic.com/v1/messages").openConnection();
+                  con.setRequestProperty("x-api-key", apiKey);
+                  con.setRequestProperty("anthropic-version", "2023-06-01");
+                  JSONObject json = send(con, body, 60000);
+                  JSONArray content = json.getJSONArray("content");
+                  StringBuilder sb = new StringBuilder();
+                  for (int i = 0; i < content.length(); i++) {
+                      JSONObject c = content.getJSONObject(i);
+                      if ("text".equals(c.optString("type"))) sb.append(c.optString("text"));
+                  }
+                  return sb.toString();
+              }
+
+              // ---------------------------------------------------------------- HTTP
+
+              private static JSONObject send(HttpURLConnection con, JSONObject body, int readTimeout) throws Exception {
+                  con.setRequestMethod("POST");
+                  con.setConnectTimeout(15000);
+                  con.setReadTimeout(readTimeout);
+                  con.setDoOutput(true);
+                  con.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                  try (OutputStream os = con.getOutputStream()) {
+                      os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                  }
+                  int code = con.getResponseCode();
+                  InputStream is = code >= 200 && code < 300 ? con.getInputStream() : con.getErrorStream();
+                  String resp = readAll(is);
+                  con.disconnect();
+                  if (code < 200 || code >= 300) {
+                      String msg = resp;
+                      try { msg = new JSONObject(resp).getJSONObject("error").getString("message"); } catch (Exception ignored) {}
+                      throw new ApiException(code, "Error " + code + ": " + msg);
+                  }
+                  return new JSONObject(resp);
+              }
+
+              private static String readAll(InputStream is) throws Exception {
+                  if (is == null) return "";
+                  ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  int n;
+                  while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+                  is.close();
+                  return bos.toString("UTF-8");
+              }
+          }
+          ALFRED_FIN
+          mkdir -p app/src/main/java/com/alfred/asistente
+          cat > app/src/main/java/com/alfred/asistente/ListenerService.java <<'ALFRED_FIN'
+          package com.alfred.asistente;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.speech.RecognitionListener;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
+
+          import java.text.Normalizer;
+          import java.util.ArrayList;
+          import java.util.Locale;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /**
+           * Escucha todo el tiempo (con la notificación visible) y, cuando oye
+           * "Alfred", toma lo que sigue como una orden.
+           */
+          public class ListenerService extends Service implements RecognitionListener {
+              private static final String CHANNEL = "alfred_listen";
+              private static final int NOTIF_ID = 7;
+              public static final String ACTION_STOP = "com.alfred.asistente.STOP";
+
+              // "alfred", "alfredo", "alfre", "al fred"
+              private static final Pattern WAKE = Pattern.compile("\\b(al ?fred(o)?|alfre)\\b[\\s,.:!¡¿?]*(.*)$");
+              private static final Pattern STOP = Pattern.compile("^(detente|alto|para|cancela|cancelar|basta|stop|gracias|es todo|nada|olvidalo)\\b.*");
+
+              private static volatile boolean running = false;
+              public static boolean isRunning() { return running; }
+
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private SpeechRecognizer recognizer;
+              private boolean awaitingCommand = false;
+              private long awaitingUntil = 0;
+              private boolean paused = false;
+              private boolean stopped = false;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  Speaker.get(this);
+                  Agent.get(this).setOnFinished(this::afterTask);
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                      Prefs.setListening(this, false);
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  startAsForeground();
+                  running = true;
+                  stopped = false;
+                  Prefs.setListening(this, true);
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      AlfredLog.add("Este celular no tiene reconocimiento de voz disponible (instala/activa la app de Google)");
+                  } else if (recognizer == null) {
+                      main.post(this::startListening);
+                      AlfredLog.add("ALFRED está escuchando. Di \"Alfred\" seguido de tu orden.");
+                  }
+                  return START_STICKY;
+              }
+
+              private void startAsForeground() {
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null) {
+                      NotificationChannel ch = new NotificationChannel(CHANNEL, "ALFRED escuchando", NotificationManager.IMPORTANCE_LOW);
+                      nm.createNotificationChannel(ch);
+                  }
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent stop = PendingIntent.getService(this, 1,
+                          new Intent(this, ListenerService.class).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE);
+                  Notification n = new Notification.Builder(this, CHANNEL)
+                          .setContentTitle("ALFRED está a su servicio")
+                          .setContentText("Diga \"Alfred\" y su orden")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setContentIntent(open)
+                          .addAction(new Notification.Action.Builder(null, "Apagar", stop).build())
+                          .setOngoing(true)
+                          .build();
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                  } else {
+                      startForeground(NOTIF_ID, n);
+                  }
+              }
+
+              // ---------------------------------------------------------------- reconocimiento de voz
+
+              private void startListening() {
+                  if (stopped || paused) return;
+                  if (Speaker.get(this).isSpeaking()) { main.postDelayed(this::startListening, 400); return; }
+                  try {
+                      if (recognizer == null) {
+                          recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                          recognizer.setRecognitionListener(this);
+                      }
+                      Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                      i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-MX");
+                      i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+                      i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+                      i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+                      i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
+                      recognizer.startListening(i);
+                  } catch (Exception e) {
+                      AlfredLog.add("Error al escuchar: " + e.getMessage());
+                      restart(1500);
+                  }
+              }
+
+              private void restart(long delay) {
+                  main.removeCallbacksAndMessages(null);
+                  main.postDelayed(this::startListening, delay);
+              }
+
+              /** Pausa el micrófono mientras ALFRED habla o trabaja, para no oírse a sí mismo. */
+              private void pause() {
+                  paused = true;
+                  main.removeCallbacksAndMessages(null);
+                  if (recognizer != null) {
+                      try { recognizer.cancel(); } catch (Exception ignored) {}
+                  }
+              }
+
+              private void resume() {
+                  paused = false;
+                  restart(300);
+              }
+
+              /** Tras una respuesta, escucha unos segundos sin necesidad de decir "Alfred" (plática continua). */
+              private void afterTask() {
+                  awaitingCommand = true;
+                  awaitingUntil = System.currentTimeMillis() + 8000;
+                  resume();
+              }
+
+              private void handle(String heard) {
+                  String text = norm(heard);
+                  AlfredLog.add("Oí: " + heard);
+
+                  if (Agent.get(this).isBusy()) {
+                      Matcher m = WAKE.matcher(text);
+                      String rest = m.find() ? m.group(3).trim() : text;
+                      if (STOP.matcher(rest).matches()) {
+                          Agent.get(this).cancel();
+                          Speaker.get(this).stop();
+                      }
+                      restart(200);
+                      return;
+                  }
+
+                  String command = null;
+                  Matcher m = WAKE.matcher(text);
+                  if (m.find()) {
+                      String rest = m.group(3).trim();
+                      // Recupera la orden con mayúsculas y acentos originales
+                      String original = heard.trim();
+                      int idx = norm(original).indexOf(rest);
+                      command = rest.isEmpty() ? "" : (idx >= 0 ? original.substring(idx) : rest);
+                  } else if (awaitingCommand && System.currentTimeMillis() < awaitingUntil) {
+                      command = heard.trim();
+                  }
+
+                  if (command == null) { restart(200); return; }
+                  awaitingCommand = false;
+
+                  if (command.isEmpty()) {
+                      awaitingCommand = true;
+                      awaitingUntil = System.currentTimeMillis() + 10000;
+                      pause();
+                      Speaker.get(this).say("¿Sí, señor?", this::resume);
+                      return;
+                  }
+                  if (STOP.matcher(norm(command)).matches()) {
+                      Speaker.get(this).say("De acuerdo.", this::resume);
+                      return;
+                  }
+                  pause();
+                  Agent.get(this).run(command); // al terminar, Agent llama afterTask()
+              }
+
+              private static String norm(String s) {
+                  String n = Normalizer.normalize(s.toLowerCase(Locale.ROOT), Normalizer.Form.NFD);
+                  return n.replaceAll("\\p{M}", "");
+              }
+
+              @Override public void onResults(Bundle results) {
+                  ArrayList<String> list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                  if (list == null || list.isEmpty()) { restart(200); return; }
+                  // Si alguna alternativa contiene la palabra de activación, usamos esa.
+                  String pick = list.get(0);
+                  for (String s : list) if (WAKE.matcher(norm(s)).find()) { pick = s; break; }
+                  handle(pick);
+              }
+
+              @Override public void onError(int error) {
+                  if (stopped || paused) return;
+                  switch (error) {
+                      case SpeechRecognizer.ERROR_NO_MATCH:
+                      case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                          restart(150); break;
+                      case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
+                          restart(800); break;
+                      case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                          AlfredLog.add("Falta el permiso de micrófono"); break;
+                      case SpeechRecognizer.ERROR_NETWORK:
+                      case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                          restart(3000); break;
+                      default:
+                          if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) {} recognizer = null; }
+                          restart(1000);
+                  }
+              }
+
+              @Override public void onReadyForSpeech(Bundle params) {}
+              @Override public void onBeginningOfSpeech() {}
+              @Override public void onRmsChanged(float rmsdB) {}
+              @Override public void onBufferReceived(byte[] buffer) {}
+              @Override public void onEndOfSpeech() {}
+              @Override public void onPartialResults(Bundle partialResults) {}
+              @Override public void onEvent(int eventType, Bundle params) {}
+
+              @Override
+              public void onDestroy() {
+                  stopped = true;
+                  running = false;
+                  main.removeCallbacksAndMessages(null);
+                  if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) {} recognizer = null; }
+                  Agent.get(this).setOnFinished(null);
+                  AlfredLog.add("ALFRED dejó de escuchar");
+                  super.onDestroy();
+              }
+
+              @Override public IBinder onBind(Intent intent) { return null; }
+          }
+          ALFRED_FIN
+          mkdir -p app/src/main/java/com/alfred/asistente
+          cat > app/src/main/java/com/alfred/asistente/MainActivity.java <<'ALFRED_FIN'
+          package com.alfred.asistente;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.app.AlertDialog;
+          import android.widget.AdapterView;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.Spinner;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Pantalla de configuración y panel de control de ALFRED. */
+          public class MainActivity extends Activity {
+              private static final int BG = Color.parseColor("#0B1220");
+              private static final int ACCENT = Color.parseColor("#38BDF8");
+              private static final int TEXT = Color.parseColor("#E0F2FE");
+              private static final int MUTED = Color.parseColor("#94A3B8");
+
+              private TextView status;
+              private TextView log;
+              private Button toggle;
+              private EditText keyInput;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  Speaker.get(this);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(BG);
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  int p = dp(20);
+                  col.setPadding(p, dp(36), p, p);
+                  scroll.addView(col);
+
+                  TextView title = text("A L F R E D", 30, ACCENT);
+                  title.setTypeface(Typeface.DEFAULT_BOLD);
+                  title.setGravity(Gravity.CENTER);
+                  col.addView(title);
+                  TextView sub = text("Su mayordomo digital", 14, MUTED);
+                  sub.setGravity(Gravity.CENTER);
+                  col.addView(sub);
+
+                  status = text("", 15, TEXT);
+                  status.setPadding(0, dp(20), 0, dp(10));
+                  col.addView(status);
+
+                  // 1. Clave
+                  col.addView(section("1. Clave de API de Gemini"));
+                  keyInput = new EditText(this);
+                  keyInput.setHint(Prefs.apiKey(this).isEmpty() ? "Pegue aquí su clave" : "Clave guardada ✓ (pegue otra para cambiarla)");
+                  keyInput.setHintTextColor(MUTED);
+                  keyInput.setTextColor(TEXT);
+                  keyInput.setSingleLine(true);
+                  keyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  col.addView(keyInput);
+                  col.addView(button("Guardar clave", v -> {
+                      String k = keyInput.getText().toString().trim();
+                      if (k.length() < 20) { toast("Esa clave parece incompleta"); return; }
+                      Prefs.setApiKey(this, k);
+                      keyInput.setText("");
+                      keyInput.setHint("Clave guardada ✓ (pegue otra para cambiarla)");
+                      toast("Clave guardada solo en este celular");
+                      refresh();
+                  }));
+
+                  // Cerebro
+                  col.addView(section("Cerebro de ALFRED"));
+                  col.addView(text("Gemini es gratis. Claude (de Anthropic) razona mejor, pero su API cobra por uso.", 13, MUTED));
+                  Spinner brain = spinner(new String[]{"Gemini (Google) – gratis", "Claude (Anthropic) – de pago"});
+                  brain.setSelection(Prefs.BRAIN_CLAUDE.equals(Prefs.brain(this)) ? 1 : 0);
+                  brain.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                          Prefs.setBrain(MainActivity.this, pos == 1 ? Prefs.BRAIN_CLAUDE : Prefs.BRAIN_GEMINI);
+                          refresh();
+                      }
+                      @Override public void onNothingSelected(AdapterView<?> p) {}
+                  });
+                  col.addView(brain);
+                  EditText claudeKey = new EditText(this);
+                  claudeKey.setHint(Prefs.claudeKey(this).isEmpty() ? "Clave de Claude (console.anthropic.com), opcional" : "Clave de Claude guardada ✓");
+                  claudeKey.setHintTextColor(MUTED);
+                  claudeKey.setTextColor(TEXT);
+                  claudeKey.setSingleLine(true);
+                  claudeKey.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  col.addView(claudeKey);
+                  col.addView(button("Guardar clave de Claude", v -> {
+                      String k = claudeKey.getText().toString().trim();
+                      if (k.length() < 20) { toast("Esa clave parece incompleta"); return; }
+                      Prefs.setClaudeKey(this, k);
+                      claudeKey.setText("");
+                      claudeKey.setHint("Clave de Claude guardada ✓");
+                      toast("Clave guardada solo en este celular");
+                      refresh();
+                  }));
+
+                  // Voz
+                  col.addView(section("Voz de ALFRED"));
+                  CheckBox premium = new CheckBox(this);
+                  premium.setText("Voz premium natural (Gemini). Si no está disponible, usa la del celular.");
+                  premium.setTextColor(TEXT);
+                  premium.setChecked(Prefs.premiumVoice(this));
+                  premium.setOnCheckedChangeListener((b, on) -> Prefs.setPremiumVoice(this, on));
+                  col.addView(premium);
+                  final String[] premiumVoices = {"Charon", "Orus", "Fenrir", "Iapetus", "Algieba", "Enceladus", "Puck"};
+                  final String[] premiumLabels = {"Charon – grave y elegante (recomendada)", "Orus – firme y seguro",
+                          "Fenrir – enérgico", "Iapetus – claro y sereno", "Algieba – suave", "Enceladus – susurrante", "Puck – alegre"};
+                  Spinner pv = spinner(premiumLabels);
+                  pv.setSelection(Math.max(0, java.util.Arrays.asList(premiumVoices).indexOf(Prefs.premiumVoiceName(this))));
+                  pv.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                          Prefs.setPremiumVoiceName(MainActivity.this, premiumVoices[pos]);
+                      }
+                      @Override public void onNothingSelected(AdapterView<?> p) {}
+                  });
+                  col.addView(pv);
+                  col.addView(button("Elegir voz del celular (respaldo)", v -> chooseSystemVoice()));
+                  col.addView(button("🔊 Probar voz", v ->
+                          Speaker.get(this).say("Buenas noches, señor. Soy ALFRED, y estoy a su entera disposición.", null)));
+
+                  // 2. Permisos
+                  col.addView(section("2. Permisos"));
+                  col.addView(button("Dar permisos de micrófono, llamadas y notificaciones", v -> askRuntimePermissions()));
+                  col.addView(button("Activar ALFRED en Accesibilidad", v -> {
+                      toast("Busque 'Aplicaciones instaladas' → ALFRED → actívelo");
+                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                  }));
+                  col.addView(button("Permitir que funcione en segundo plano (batería)", v -> askBattery()));
+                  col.addView(button("Si Accesibilidad sale bloqueada: abrir Info de la app", v -> {
+                      toast("Toque ⋮ (arriba a la derecha) → 'Permitir ajustes restringidos'");
+                      startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+                  }));
+
+                  // 3. Encender
+                  col.addView(section("3. Encender"));
+                  toggle = button("", v -> toggleListening());
+                  col.addView(toggle);
+
+                  // Probar escribiendo
+                  col.addView(section("Probar con una orden escrita"));
+                  EditText cmd = new EditText(this);
+                  cmd.setHint("Ej: abre WhatsApp, prende la linterna…");
+                  cmd.setHintTextColor(MUTED);
+                  cmd.setTextColor(TEXT);
+                  col.addView(cmd);
+                  col.addView(button("Enviar orden", v -> {
+                      String c = cmd.getText().toString().trim();
+                      if (c.isEmpty()) return;
+                      cmd.setText("");
+                      Agent.get(this).run(c);
+                      moveTaskToBack(true); // deja la pantalla libre para que ALFRED trabaje
+                  }));
+
+                  // Modelo (avanzado)
+                  col.addView(section("Avanzado: modelo de IA"));
+                  EditText model = new EditText(this);
+                  model.setText(Prefs.model(this));
+                  model.setTextColor(TEXT);
+                  model.setSingleLine(true);
+                  col.addView(model);
+                  col.addView(button("Guardar modelo", v -> {
+                      Prefs.setModel(this, model.getText().toString());
+                      toast("Modelo: " + Prefs.model(this));
+                  }));
+
+                  col.addView(section("Bitácora"));
+                  log = text("", 12, MUTED);
+                  log.setTypeface(Typeface.MONOSPACE);
+                  col.addView(log);
+
+                  setContentView(scroll);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  AlfredLog.setListener(all -> log.setText(all.isEmpty() ? "(vacía)" : all));
+                  refresh();
+              }
+
+              @Override
+              protected void onPause() {
+                  AlfredLog.setListener(null);
+                  super.onPause();
+              }
+
+              private void refresh() {
+                  boolean key = Prefs.brainReady(this);
+                  boolean acc = AlfredAccessibilityService.isOn();
+                  boolean mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+                  boolean on = ListenerService.isRunning();
+                  status.setText(
+                          (key ? "✅" : "❌") + " Clave de API (" + (Prefs.BRAIN_CLAUDE.equals(Prefs.brain(this)) ? "Claude" : "Gemini") + ")\n" +
+                          (mic ? "✅" : "❌") + " Micrófono\n" +
+                          (acc ? "✅" : "❌") + " Accesibilidad (ver y tocar la pantalla)\n" +
+                          (on ? "🟢 ALFRED escuchando" : "⚪ ALFRED apagado"));
+                  toggle.setText(on ? "Apagar ALFRED" : "Encender ALFRED (escuchar \"Alfred…\")");
+              }
+
+              private void toggleListening() {
+                  if (ListenerService.isRunning()) {
+                      stopService(new Intent(this, ListenerService.class));
+                      Prefs.setListening(this, false);
+                      toggle.postDelayed(this::refresh, 300);
+                      return;
+                  }
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      askRuntimePermissions();
+                      toast("Primero permita el micrófono");
+                      return;
+                  }
+                  if (!Prefs.brainReady(this)) { toast("Primero guarde la clave del cerebro elegido"); return; }
+                  startForegroundService(new Intent(this, ListenerService.class));
+                  Speaker.get(this).say("A su servicio, señor.", null);
+                  toggle.postDelayed(this::refresh, 500);
+              }
+
+              private void askRuntimePermissions() {
+                  List<String> perms = new ArrayList<>();
+                  perms.add(Manifest.permission.RECORD_AUDIO);
+                  perms.add(Manifest.permission.CALL_PHONE);
+                  if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS);
+                  requestPermissions(perms.toArray(new String[0]), 1);
+              }
+
+              private void askBattery() {
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  if (pm.isIgnoringBatteryOptimizations(getPackageName())) { toast("Ya está permitido ✓"); return; }
+                  Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+                  try { startActivity(i); } catch (Exception e) { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); }
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  refresh();
+              }
+
+              // ---------------------------------------------------------------- utilidades de interfaz
+
+              private TextView text(String s, int sp, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(color);
+                  return t;
+              }
+
+              private TextView section(String s) {
+                  TextView t = text(s, 16, ACCENT);
+                  t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setPadding(0, dp(22), 0, dp(6));
+                  return t;
+              }
+
+              private Button button(String s, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(s);
+                  b.setAllCaps(false);
+                  b.setOnClickListener(l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  lp.topMargin = dp(4);
+                  b.setLayoutParams(lp);
+                  return b;
+              }
+
+              private Spinner spinner(String[] items) {
+                  Spinner s = new Spinner(this);
+                  ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, items);
+                  a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  s.setAdapter(a);
+                  return s;
+              }
+
+              private void chooseSystemVoice() {
+                  final java.util.List<String> voices = Speaker.get(this).systemVoices();
+                  if (voices.isEmpty()) {
+                      toast("No encontré voces en español. Instale 'Servicios de voz de Google' desde la Play Store.");
+                      return;
+                  }
+                  new AlertDialog.Builder(this)
+                          .setTitle("Voces en español del celular")
+                          .setItems(voices.toArray(new String[0]), (d, which) -> {
+                              Prefs.setSystemVoice(this, voices.get(which));
+                              Speaker.get(this).applySystemVoice();
+                              boolean prem = Prefs.premiumVoice(this);
+                              Prefs.setPremiumVoice(this, false);
+                              Speaker.get(this).say("Así sueno con esta voz, señor.", () -> Prefs.setPremiumVoice(this, prem));
+                          })
+                          .show();
+              }
+
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+              private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+          }
+          ALFRED_FIN
+          mkdir -p app/src/main/java/com/alfred/asistente
+          cat > app/src/main/java/com/alfred/asistente/Prefs.java <<'ALFRED_FIN'
+          package com.alfred.asistente;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          /** Guarda la configuración de ALFRED solo en este celular. */
+          public final class Prefs {
+              public static final String DEFAULT_MODEL = "gemini-3.5-flash";
+              public static final String FALLBACK_MODEL = "gemini-flash-latest";
+              public static final String DEFAULT_CLAUDE_MODEL = "claude-haiku-5-5";
+              public static final String DEFAULT_TTS_MODEL = "gemini-3.1-flash-tts-preview";
+              public static final String FALLBACK_TTS_MODEL = "gemini-2.5-flash-preview-tts";
+              public static final String DEFAULT_PREMIUM_VOICE = "Charon"; // voz masculina, grave y elegante
+
+              public static final String BRAIN_GEMINI = "gemini";
+              public static final String BRAIN_CLAUDE = "claude";
+
+              private Prefs() {}
+
+              private static SharedPreferences sp(Context c) {
+                  return c.getApplicationContext().getSharedPreferences("alfred", Context.MODE_PRIVATE);
+              }
+
+              private static String get(Context c, String k, String def) {
+                  String v = sp(c).getString(k, "").trim();
+                  return v.isEmpty() ? def : v;
+              }
+
+              private static void put(Context c, String k, String v) {
+                  sp(c).edit().putString(k, v == null ? "" : v.trim()).apply();
+              }
+
+              // Cerebro
+              public static String brain(Context c) { return get(c, "brain", BRAIN_GEMINI); }
+              public static void setBrain(Context c, String v) { put(c, "brain", v); }
+
+              public static String apiKey(Context c) { return get(c, "api_key", ""); }
+              public static void setApiKey(Context c, String v) { put(c, "api_key", v); }
+
+              public static String model(Context c) { return get(c, "model", DEFAULT_MODEL); }
+              public static void setModel(Context c, String v) { put(c, "model", v); }
+
+              public static String claudeKey(Context c) { return get(c, "claude_key", ""); }
+              public static void setClaudeKey(Context c, String v) { put(c, "claude_key", v); }
+
+              public static String claudeModel(Context c) { return get(c, "claude_model", DEFAULT_CLAUDE_MODEL); }
+              public static void setClaudeModel(Context c, String v) { put(c, "claude_model", v); }
+
+              /** ¿Hay una clave para el cerebro elegido? */
+              public static boolean brainReady(Context c) {
+                  return BRAIN_CLAUDE.equals(brain(c)) ? !claudeKey(c).isEmpty() : !apiKey(c).isEmpty();
+              }
+
+              // Voz
+              public static boolean premiumVoice(Context c) { return sp(c).getBoolean("premium_voice", true); }
+              public static void setPremiumVoice(Context c, boolean v) { sp(c).edit().putBoolean("premium_voice", v).apply(); }
+
+              public static String premiumVoiceName(Context c) { return get(c, "premium_voice_name", DEFAULT_PREMIUM_VOICE); }
+              public static void setPremiumVoiceName(Context c, String v) { put(c, "premium_voice_name", v); }
+
+              public static String systemVoice(Context c) { return get(c, "system_voice", ""); }
+              public static void setSystemVoice(Context c, String v) { put(c, "system_voice", v); }
+
+              // Estado
+              public static boolean listening(Context c) { return sp(c).getBoolean("listening", false); }
+              public static void setListening(Context c, boolean v) { sp(c).edit().putBoolean("listening", v).apply(); }
+          }
+          ALFRED_FIN
+          mkdir -p app/src/main/java/com/alfred/asistente
+          cat > app/src/main/java/com/alfred/asistente/Speaker.java <<'ALFRED_FIN'
+          package com.alfred.asistente;
+
+          import android.content.Context;
+          import android.media.AudioAttributes;
+          import android.media.AudioFormat;
+          import android.media.AudioTrack;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import android.speech.tts.Voice;
+          import android.util.Base64;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.atomic.AtomicInteger;
+
+          /**
+           * La voz de ALFRED.
+           * - Voz premium: Gemini TTS (voz masculina "Charon" por defecto), muy natural.
+           * - Respaldo: la voz del sistema del celular (se elige una masculina en español si existe).
+           */
+          public final class Speaker {
+              private static Speaker instance;
+
+              private final Context ctx;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final Map<String, Runnable> pending = new HashMap<>();
+              private final AtomicInteger counter = new AtomicInteger();
+              private final ExecutorService audioExec = Executors.newSingleThreadExecutor();
+              private TextToSpeech tts;
+              private boolean ready = false;
+              private volatile boolean speaking = false;
+              private volatile AudioTrack track;
+              private volatile int generation = 0;
+              private volatile boolean premiumBroken = false;
+
+              public static synchronized Speaker get(Context c) {
+                  if (instance == null) instance = new Speaker(c.getApplicationContext());
+                  return instance;
+              }
+
+              private Speaker(Context c) {
+                  ctx = c;
+                  tts = new TextToSpeech(c, status -> {
+                      if (status == TextToSpeech.SUCCESS) {
+                          int r = tts.setLanguage(new Locale("es", "MX"));
+                          if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+                              r = tts.setLanguage(new Locale("es", "US"));
+                              if (r < 0) tts.setLanguage(new Locale("es"));
+                          }
+                          applySystemVoice();
+                          tts.setSpeechRate(1.0f);
+                          tts.setPitch(0.88f); // un poco más grave
+                          ready = true;
+                      } else {
+                          AlfredLog.add("No se pudo iniciar la voz del sistema");
+                      }
+                  });
+                  tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                      @Override public void onStart(String id) { speaking = true; }
+                      @Override public void onDone(String id) { finish(id); }
+                      @SuppressWarnings("deprecation")
+                      @Override public void onError(String id) { finish(id); }
+                  });
+              }
+
+              // ---------------------------------------------------------------- voces del sistema
+
+              /** Voces en español instaladas en el celular. */
+              public List<String> systemVoices() {
+                  List<String> out = new ArrayList<>();
+                  if (!ready) return out;
+                  try {
+                      for (Voice v : tts.getVoices()) {
+                          if (v.getLocale() != null && "es".equals(v.getLocale().getLanguage())
+                                  && !v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) {
+                              out.add(v.getName());
+                          }
+                      }
+                  } catch (Exception ignored) {}
+                  java.util.Collections.sort(out);
+                  return out;
+              }
+
+              public void applySystemVoice() {
+                  try {
+                      String wanted = Prefs.systemVoice(ctx);
+                      Voice best = null;
+                      for (Voice v : tts.getVoices()) {
+                          if (v.getLocale() == null || !"es".equals(v.getLocale().getLanguage())) continue;
+                          if (!wanted.isEmpty() && v.getName().equals(wanted)) { best = v; break; }
+                          // Sin elección: preferimos voces masculinas conocidas de Google
+                          String n = v.getName().toLowerCase(Locale.ROOT);
+                          if (wanted.isEmpty() && (n.contains("male") && !n.contains("female")
+                                  || n.contains("es-us-x-esd") || n.contains("es-es-x-eed") || n.contains("es-es-x-eef"))) {
+                              best = v;
+                          }
+                      }
+                      if (best != null) tts.setVoice(best);
+                  } catch (Exception ignored) {}
+              }
+
+              // ---------------------------------------------------------------- hablar
+
+              private void finish(String id) {
+                  speaking = false;
+                  Runnable r;
+                  synchronized (pending) { r = pending.remove(id); }
+                  if (r != null) main.post(r);
+              }
+
+              public boolean isSpeaking() { return speaking; }
+
+              /** Habla y, al terminar, ejecuta onDone en el hilo principal. */
+              public void say(String text, Runnable onDone) {
+                  AlfredLog.add("ALFRED: " + text);
+                  if (text == null || text.trim().isEmpty()) {
+                      if (onDone != null) main.post(onDone);
+                      return;
+                  }
+                  final String id = "u" + counter.incrementAndGet();
+                  if (onDone != null) synchronized (pending) { pending.put(id, onDone); }
+                  stopAudio();
+                  speaking = true;
+                  final int gen = ++generation;
+
+                  String key = Prefs.apiKey(ctx);
+                  if (Prefs.premiumVoice(ctx) && !key.isEmpty() && !premiumBroken) {
+                      audioExec.execute(() -> {
+                          try {
+                              byte[] pcm = premiumAudio(key, text);
+                              if (gen != generation) { finish(id); return; }
+                              playPcm(pcm, gen);
+                              finish(id);
+                          } catch (Exception e) {
+                              AlfredLog.add("Voz premium no disponible (" + e.getMessage() + "), uso la voz del celular");
+                              if (e instanceof GeminiClient.ApiException) {
+                                  int code = ((GeminiClient.ApiException) e).code;
+                                  if (code == 403 || code == 404 || code == 429 || code == 400) premiumBroken = true;
+                              }
+                              if (gen == generation) main.post(() -> systemSay(text, id));
+                              else finish(id);
+                          }
+                      });
+                  } else {
+                      systemSay(text, id);
+                  }
+              }
+
+              private void systemSay(String text, String id) {
+                  if (!ready) {
+                      main.postDelayed(() -> { if (ready) systemSay(text, id); else finish(id); }, 600);
+                      return;
+                  }
+                  tts.speak(text, TextToSpeech.QUEUE_FLUSH, new Bundle(), id);
+              }
+
+              /** Pide el audio a Gemini TTS: devuelve PCM 16 bits, 24 kHz, mono. */
+              private byte[] premiumAudio(String key, String text) throws Exception {
+                  String voice = Prefs.premiumVoiceName(ctx);
+                  String prompt = "Di lo siguiente en español de México, con voz masculina, cálida, serena y elegante, " +
+                          "como un mayordomo británico refinado y amable, a ritmo natural: " + text;
+                  try {
+                      return ttsCall(key, Prefs.DEFAULT_TTS_MODEL, voice, prompt);
+                  } catch (GeminiClient.ApiException e) {
+                      if (e.code == 404) return ttsCall(key, Prefs.FALLBACK_TTS_MODEL, voice, prompt);
+                      throw e;
+                  }
+              }
+
+              private byte[] ttsCall(String key, String model, String voice, String prompt) throws Exception {
+                  JSONObject body = new JSONObject()
+                          .put("contents", new JSONArray().put(new JSONObject()
+                                  .put("parts", new JSONArray().put(new JSONObject().put("text", prompt)))))
+                          .put("generationConfig", new JSONObject()
+                                  .put("responseModalities", new JSONArray().put("AUDIO"))
+                                  .put("speechConfig", new JSONObject()
+                                          .put("voiceConfig", new JSONObject()
+                                                  .put("prebuiltVoiceConfig", new JSONObject().put("voiceName", voice)))));
+                  JSONObject resp = GeminiClient.postJson(
+                          "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
+                          key, body, 45000);
+                  JSONArray parts = resp.getJSONArray("candidates").getJSONObject(0)
+                          .getJSONObject("content").getJSONArray("parts");
+                  for (int i = 0; i < parts.length(); i++) {
+                      JSONObject inline = parts.getJSONObject(i).optJSONObject("inlineData");
+                      if (inline != null) return Base64.decode(inline.getString("data"), Base64.DEFAULT);
+                  }
+                  throw new Exception("sin audio en la respuesta");
+              }
+
+              private void playPcm(byte[] pcm, int gen) throws InterruptedException {
+                  int rate = 24000;
+                  AudioTrack t = new AudioTrack.Builder()
+                          .setAudioAttributes(new AudioAttributes.Builder()
+                                  .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                          .setAudioFormat(new AudioFormat.Builder()
+                                  .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                  .setSampleRate(rate)
+                                  .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                          .setTransferMode(AudioTrack.MODE_STATIC)
+                          .setBufferSizeInBytes(Math.max(pcm.length, 4096))
+                          .build();
+                  track = t;
+                  t.write(pcm, 0, pcm.length);
+                  t.play();
+                  long ms = pcm.length * 1000L / (rate * 2);
+                  long end = System.currentTimeMillis() + ms + 150;
+                  while (System.currentTimeMillis() < end && gen == generation) Thread.sleep(50);
+                  try { t.stop(); } catch (Exception ignored) {}
+                  t.release();
+                  if (track == t) track = null;
+              }
+
+              private void stopAudio() {
+                  AudioTrack t = track;
+                  if (t != null) { try { t.pause(); t.flush(); } catch (Exception ignored) {} }
+              }
+
+              public void stop() {
+                  generation++;
+                  stopAudio();
+                  if (tts != null) tts.stop();
+                  speaking = false;
+              }
+          }
+          ALFRED_FIN
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_alfred.xml <<'ALFRED_FIN'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#0B1220" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#00000000" android:strokeColor="#38BDF8" android:strokeWidth="5"
+                  android:pathData="M54,54m-30,0a30,30 0,1 1,60 0a30,30 0,1 1,-60 0" />
+              <path android:fillColor="#38BDF8" android:pathData="M54,54m-12,0a12,12 0,1 1,24 0a12,12 0,1 1,-24 0" />
+              <path android:fillColor="#E0F2FE" android:pathData="M54,54m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+          </vector>
+          ALFRED_FIN
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'ALFRED_FIN'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">ALFRED</string>
+              <string name="accessibility_desc">Permite que ALFRED lea la pantalla y toque, escriba y deslice por ti cuando se lo pides con la voz. ALFRED solo actúa cuando le das una orden.</string>
+          </resources>
+          ALFRED_FIN
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'ALFRED_FIN'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:canTakeScreenshot="false"
+              android:description="@string/accessibility_desc"
+              android:notificationTimeout="200" />
+          ALFRED_FIN
+                    cat > build.gradle.kts <<'ALFRED_FIN'
+          plugins {
+              id("com.android.application") version "8.9.1" apply false
+          }
+          ALFRED_FIN
+                    cat > gradle.properties <<'ALFRED_FIN'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          ALFRED_FIN
+                    cat > settings.gradle.kts <<'ALFRED_FIN'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ALFRED"
+          include(":app")
+          ALFRED_FIN
+      - name: Compilar
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ALFRED.apk
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete ultima --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+          gh release create ultima ALFRED.apk -R "$GITHUB_REPOSITORY" --title "ALFRED" --notes "Toca ALFRED.apk para descargarlo"
